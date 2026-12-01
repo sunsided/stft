@@ -14,12 +14,16 @@ streaming APIs, and optional mel spectrograms / MFCCs.
 - **Forward STFT** over real signals, streaming or batch, backed by
   [`realfft`](https://crates.io/crates/realfft) (≈2× faster and half the memory
   of a full complex FFT on real input).
+- **Complex-input STFT** (`ComplexStft`) for IQ / baseband signals: all
+  `fft_size` bins, signed frequencies and `fftshift`, so the sign of a Doppler
+  shift survives. `ComplexIstft` inverts it.
 - **Inverse STFT** with weighted overlap-add (WOLA) for perfect reconstruction,
   streaming or batch.
 - **Windows**: rectangular, Hann, Hamming, Blackman, Blackman-Harris, Nuttall,
   flat-top, Bartlett, triangular, Welch, cosine, Tukey, Kaiser, Gaussian -
   periodic (spectral-analysis) or symmetric (filter-design).
-- **Spectrum helpers**: magnitude, power, phase, and decibel conversions.
+- **Spectrum helpers**: magnitude, power, phase, decibel conversions, and
+  `fftshift`/`ifftshift`.
 - **Mel & MFCC** (`mel` feature): librosa-compatible filterbank, mel scales and
   an orthonormal DCT-II.
 - **`#![forbid(unsafe_code)]`** - 100% safe Rust.

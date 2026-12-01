@@ -8,6 +8,7 @@ use crate::stft::{apply_scale, fill_frame};
 use alloc::vec;
 use alloc::vec::Vec;
 use num_complex::Complex;
+use num_traits::Zero;
 use realfft::FftNum;
 
 #[cfg(feature = "rayon")]
@@ -106,7 +107,7 @@ fn reflect_index(p: isize, len: isize) -> usize {
 }
 
 /// Pad `signal` by `pad` samples on each side according to `mode`.
-fn pad_signal<T: Sample>(signal: &[T], pad: usize, mode: PadMode) -> Vec<T> {
+pub(crate) fn pad_signal<T: Copy + Zero>(signal: &[T], pad: usize, mode: PadMode) -> Vec<T> {
     let len = signal.len();
     if pad == 0 {
         return signal.to_vec();
@@ -137,7 +138,12 @@ fn pad_signal<T: Sample>(signal: &[T], pad: usize, mode: PadMode) -> Vec<T> {
 /// caller must make sure that `hop > 0`. The sum `signal_len + 2 * pad` does not
 /// overflow because both terms are lengths of in-memory buffers (at most
 /// `isize::MAX` each).
-fn frame_count(signal_len: usize, frame_len: usize, hop: usize, center: bool) -> (usize, usize) {
+pub(crate) fn frame_count(
+    signal_len: usize,
+    frame_len: usize,
+    hop: usize,
+    center: bool,
+) -> (usize, usize) {
     let pad = if center { frame_len / 2 } else { 0 };
     let padded_len = signal_len + 2 * pad;
     let n_frames = if padded_len >= frame_len {

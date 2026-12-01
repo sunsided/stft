@@ -277,3 +277,173 @@ proptest! {
         }
     }
 }
+
+/// A complex signal of length `len` built from interleaved `(re, im)` pairs.
+fn complex_signal(len: std::ops::Range<usize>) -> impl Strategy<Value = Vec<Complex<f64>>> {
+    prop::collection::vec((-1.0f64..1.0, -1.0f64..1.0), len).prop_map(|pairs| {
+        pairs
+            .into_iter()
+            .map(|(re, im)| Complex::new(re, im))
+            .collect()
+    })
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(64))]
+
+    /// Real input promoted to complex reproduces the real STFT on the
+    /// non-negative bins, and its conjugate on the mirrored negative bins, for
+    /// any window, hop, FFT size, scaling and padding.
+    #[test]
+    fn complex_matches_real_on_real_input(
+        function in any_window_function(),
+        frame in 2usize..48,
+        hop_frac in 0.0f64..1.0,
+        extra_fft in 0usize..9,
+        scaling in prop_oneof![Just(Scaling::None), Just(Scaling::Magnitude), Just(Scaling::Density)],
+        center in any::<bool>(),
+        mode in any_pad_mode(),
+        signal in prop::collection::vec(-1.0f64..1.0, 0..160),
+    ) {
+        let hop = 1 + (hop_frac * (frame - 1) as f64) as usize;
+        let fft_size = frame + extra_fft;
+        let configure = || Stft::builder()
+            .window(Window::<f64>::new(function, frame, Symmetry::Periodic))
+            .hop_size(hop)
+            .fft_size(fft_size)
+            .scaling(scaling)
+            .sample_rate(1000.0)
+            .center(center)
+            .pad_mode(mode);
+
+        let real = configure().build().unwrap().spectrogram(&signal);
+        let promoted: Vec<_> = signal.iter().map(|&x| Complex::new(x, 0.0)).collect();
+        let mut complex_stft = configure().build_complex().unwrap();
+        prop_assert_eq!(complex_stft.n_freqs(), fft_size);
+        let complex = complex_stft.spectrogram(&promoted);
+
+        prop_assert_eq!(complex.n_frames(), real.n_frames());
+        for (r, c) in real.columns().zip(complex.columns()) {
+            for (k, a) in r.iter().enumerate() {
+                prop_assert!((a - c[k]).norm() < 1e-9, "bin {k}");
+                if k > 0 {
+                    prop_assert!((a.conj() - c[fft_size - k]).norm() < 1e-9, "bin -{k}");
+                }
+            }
+        }
+    }
+
+    /// Complex streaming and batch processing give the same columns, and the
+    /// frame count is `1 + (len - frame) / hop`.
+    #[test]
+    fn complex_streaming_matches_batch(
+        function in any_window_function(),
+        frame in 2usize..48,
+        hop_frac in 0.0f64..1.0,
+        extra_fft in 0usize..9,
+        signal in complex_signal(0..160),
+    ) {
+        let hop = 1 + (hop_frac * (frame - 1) as f64) as usize;
+        let build = || Stft::builder()
+            .window(Window::<f64>::new(function, frame, Symmetry::Periodic))
+            .hop_size(hop)
+            .fft_size(frame + extra_fft)
+            .build_complex()
+            .unwrap();
+
+        let spec = build().spectrogram(&signal);
+        let mut stream = build();
+        stream.append(&signal);
+        let columns: Vec<_> = stream.columns().collect();
+
+        let expected_frames = if signal.len() >= frame { 1 + (signal.len() - frame) / hop } else { 0 };
+        prop_assert_eq!(spec.n_frames(), expected_frames);
+        prop_assert!(stream.buffered() < frame);
+        assert_spec_close(&columns, &spec, 1e-12)?;
+    }
+
+    /// The complex STFT is linear over complex scalars.
+    #[test]
+    fn complex_stft_is_linear(
+        x in complex_signal(256..512),
+        y in complex_signal(256..512),
+        (a_re, a_im, b_re, b_im) in (-3.0f64..3.0, -3.0f64..3.0, -3.0f64..3.0, -3.0f64..3.0),
+    ) {
+        let (a, b) = (Complex::new(a_re, a_im), Complex::new(b_re, b_im));
+        let n = x.len().min(y.len());
+        let z: Vec<_> = (0..n).map(|i| a * x[i] + b * y[i]).collect();
+        let build = || Stft::builder()
+            .window(Window::<f64>::hann(64))
+            .hop_size(16)
+            .build_complex()
+            .unwrap();
+
+        let (sx, sy, sz) = (build().spectrogram(&x[..n]), build().spectrogram(&y[..n]), build().spectrogram(&z));
+        for f in 0..sz.n_frames() {
+            for (k, zc) in sz.column(f).iter().enumerate() {
+                prop_assert!((zc - (sx.column(f)[k] * a + sy.column(f)[k] * b)).norm() < 1e-9);
+            }
+        }
+    }
+
+    /// `fftshift` puts `freqs` in strictly ascending order with `0` at
+    /// `n / 2`, and `ifftshift` restores FFT order.
+    #[test]
+    fn fftshift_sorts_signed_freqs(frame in 1usize..64, extra_fft in 0usize..9) {
+        let stft = Stft::builder()
+            .window(Window::<f64>::rectangular(frame))
+            .fft_size(frame + extra_fft)
+            .build_complex()
+            .unwrap();
+        let original = stft.freqs(1000.0);
+        let mut freqs = original.clone();
+
+        ruststft::spectrum::fftshift(&mut freqs);
+        prop_assert_eq!(freqs[freqs.len() / 2], 0.0);
+        prop_assert!(freqs.windows(2).all(|w| w[0] < w[1]));
+        ruststft::spectrum::ifftshift(&mut freqs);
+        prop_assert_eq!(freqs, original);
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(64))]
+
+    /// Complex STFT followed by complex ISTFT reconstructs the signal for any
+    /// invertible window, hop up to half the frame, FFT zero padding, scaling
+    /// and padding mode. Same coverage rules as `round_trip_any_config`.
+    #[test]
+    fn complex_round_trip_any_config(
+        (frame, function) in (4usize..48).prop_flat_map(|frame| (Just(frame), invertible_window(frame))),
+        hop_frac in 0.0f64..1.0,
+        extra_fft in 0usize..9,
+        scaling in prop_oneof![Just(Scaling::None), Just(Scaling::Magnitude), Just(Scaling::Density)],
+        center in any::<bool>(),
+        mode in any_pad_mode(),
+        signal in complex_signal(100..200),
+    ) {
+        let hop = 1 + (hop_frac * (frame / 2 - 1) as f64) as usize;
+        let mut stft = Stft::builder()
+            .window(Window::<f64>::new(function, frame, Symmetry::Periodic))
+            .hop_size(hop)
+            .fft_size(frame + extra_fft)
+            .scaling(scaling)
+            .sample_rate(8000.0)
+            .center(center)
+            .pad_mode(mode)
+            .build_complex()
+            .unwrap();
+        let spec = stft.spectrogram(&signal);
+        let istft = stft.inverse().unwrap();
+        prop_assert_eq!(istft.n_freqs(), spec.n_freqs());
+        let recon = istft.reconstruct(&spec).unwrap();
+
+        let span = (spec.n_frames() - 1) * hop + frame;
+        let covered = if center { span - 2 * (frame / 2) } else { span };
+        prop_assert_eq!(recon.len(), covered);
+        let checked = if center { 0..covered } else { frame..covered.saturating_sub(frame) };
+        for i in checked {
+            prop_assert!((recon[i] - signal[i]).norm() < 1e-9, "sample {i}: {} vs {}", recon[i], signal[i]);
+        }
+    }
+}

@@ -1,13 +1,16 @@
 //! Inverse short-time Fourier transform via weighted overlap-add (WOLA).
 
 use crate::batch::Spectrogram;
+use crate::complex::ComplexIstft;
 use crate::error::StftError;
 use crate::sample::{cast, Sample};
 use crate::stft::{is_valid_scale, FrameGeometry, Stft};
 use crate::window::Window;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::ops::{Add, Div, Mul};
 use num_complex::Complex;
+use num_traits::Zero;
 use realfft::{ComplexToReal, FftNum, RealFftPlanner};
 
 /// Builder for [`Istft`].
@@ -73,45 +76,175 @@ impl<T: Sample + FftNum> IstftBuilder<T> {
     /// coefficient, an out-of-range hop, an FFT size smaller than the frame
     /// length, or a forward scale that is not finite or is zero
     /// ([`StftError::InvalidScale`]).
-    pub fn build(self) -> Result<Istft<T>, StftError> {
-        let window = self.window.ok_or(StftError::MissingWindow)?;
-        let FrameGeometry {
-            frame_len,
-            hop,
-            fft_size,
-        } = FrameGeometry::validate(&window, self.hop, self.fft_size)?;
-        if !is_valid_scale(self.forward_scale) {
-            return Err(StftError::InvalidScale);
-        }
-
-        let fft = RealFftPlanner::<T>::new().plan_fft_inverse(fft_size);
+    pub fn build(mut self) -> Result<Istft<T>, StftError> {
+        let (window, geometry, inv_scale) = self.validate()?;
+        let fft = RealFftPlanner::<T>::new().plan_fft_inverse(geometry.fft_size);
         let spec_in = fft.make_input_vec();
         let frame_out = fft.make_output_vec();
         let scratch = fft.make_scratch_vec();
         let n_freqs = spec_in.len();
 
-        // Undo the unnormalized inverse FFT (factor `fft_size`) and the forward
-        // scaling factor in one division.
-        let inv_scale = T::one() / (self.forward_scale * cast::<T>(fft_size as f64));
-
         Ok(Istft {
-            window,
-            frame_len,
-            hop,
-            fft_size,
+            fft_size: geometry.fft_size,
             n_freqs,
             inv_scale,
-            center: self.center,
             fft,
             spec_in,
             frame_out,
             scratch,
+            wola: Wola::new(window, &geometry, self.center),
+        })
+    }
+
+    /// Validate the configuration and build a [`ComplexIstft`], which
+    /// reconstructs a complex signal from two-sided columns of `fft_size` bins.
+    ///
+    /// # Errors
+    /// Same as [`build`](Self::build).
+    pub fn build_complex(mut self) -> Result<ComplexIstft<T>, StftError> {
+        let (window, geometry, inv_scale) = self.validate()?;
+        Ok(ComplexIstft::new(
+            Wola::new(window, &geometry, self.center),
+            geometry.fft_size,
+            inv_scale,
+        ))
+    }
+
+    /// Check the configuration and compute the inverse scale factor, which
+    /// undoes the unnormalized inverse FFT (factor `fft_size`) and the forward
+    /// scaling in one multiplication.
+    ///
+    /// Takes the window out of the builder, so call it once.
+    fn validate(&mut self) -> Result<(Window<T>, FrameGeometry, T), StftError> {
+        let window = self.window.take().ok_or(StftError::MissingWindow)?;
+        let geometry = FrameGeometry::validate(&window, self.hop, self.fft_size)?;
+        if !is_valid_scale(self.forward_scale) {
+            return Err(StftError::InvalidScale);
+        }
+
+        let inv_scale = T::one() / (self.forward_scale * cast::<T>(geometry.fft_size as f64));
+        Ok((window, geometry, inv_scale))
+    }
+}
+
+/// Weighted overlap-add state shared by the real and complex inverse
+/// transforms.
+///
+/// `S` is the output sample type: `T` for [`Istft`], `Complex<T>` for
+/// [`ComplexIstft`]. The window and the normalization stay real.
+pub(crate) struct Wola<T, S> {
+    window: Window<T>,
+    frame_len: usize,
+    hop: usize,
+    center: bool,
+    output: Vec<S>,
+    norm: Vec<T>,
+    /// Start of the next frame, relative to the first sample still in `output`.
+    pos: usize,
+    /// Number of frames added so far.
+    frames: usize,
+    /// Centered padding at the signal start that is not yet trimmed. Becomes
+    /// `0` once [`Wola::drain_ready`] has dropped it.
+    front_pad: usize,
+}
+
+impl<T, S> Wola<T, S>
+where
+    T: Sample,
+    S: Copy + Zero + Add<Output = S> + Mul<T, Output = S> + Div<T, Output = S>,
+{
+    /// Start an empty overlap-add for a validated frame layout.
+    pub(crate) fn new(window: Window<T>, geometry: &FrameGeometry, center: bool) -> Self {
+        Self {
+            window,
+            frame_len: geometry.frame_len,
+            hop: geometry.hop,
+            center,
             output: Vec::new(),
             norm: Vec::new(),
             pos: 0,
             frames: 0,
-            front_pad: if self.center { frame_len / 2 } else { 0 },
-        })
+            front_pad: if center { geometry.frame_len / 2 } else { 0 },
+        }
+    }
+
+    /// Number of frames added so far.
+    pub(crate) fn frames(&self) -> usize {
+        self.frames
+    }
+
+    /// Scale the first `frame_len` samples of `frame` by `inv_scale`, window
+    /// them and overlap-add them at the current position, then advance by
+    /// `hop`.
+    pub(crate) fn add_frame(&mut self, frame: &[S], inv_scale: T) {
+        let end = self.pos + self.frame_len;
+        if self.output.len() < end {
+            self.output.resize(end, S::zero());
+            self.norm.resize(end, T::zero());
+        }
+
+        let frame_len = self.frame_len;
+        let pos = self.pos;
+        let win = self.window.coefficients();
+        let out_seg = &mut self.output[pos..pos + frame_len];
+        let norm_seg = &mut self.norm[pos..pos + frame_len];
+        for (((o, n), &w), &fo) in out_seg
+            .iter_mut()
+            .zip(norm_seg.iter_mut())
+            .zip(win)
+            .zip(&frame[..frame_len])
+        {
+            let recon = fo * inv_scale;
+            *o = *o + recon * w;
+            *n = *n + w * w;
+        }
+
+        self.pos += self.hop;
+        self.frames += 1;
+    }
+
+    /// Move all samples that no later frame can change into `out`; see
+    /// [`Istft::drain_ready`].
+    pub(crate) fn drain_ready(&mut self, out: &mut Vec<S>) -> usize {
+        let end_pad = if self.center { self.frame_len / 2 } else { 0 };
+        let ready = self.pos.min(self.output.len().saturating_sub(end_pad));
+        normalize(&mut self.output[..ready], &self.norm[..ready]);
+
+        let skip = self.front_pad.min(ready);
+        self.front_pad -= skip;
+        let before = out.len();
+        out.extend(self.output.drain(..ready).skip(skip));
+        self.norm.drain(..ready);
+        self.pos -= ready;
+
+        out.len() - before
+    }
+
+    /// Normalize and return the remaining samples, trimming centered padding;
+    /// see [`Istft::finish`].
+    pub(crate) fn finish(self) -> Vec<S> {
+        let mut output = self.output;
+        normalize(&mut output, &self.norm);
+
+        if self.center {
+            let end_pad = self.frame_len / 2;
+            let front = self.front_pad.min(output.len());
+            output.drain(..front);
+            output.truncate(output.len().saturating_sub(end_pad));
+        }
+
+        output
+    }
+}
+
+/// Divide each overlap-added sample by its accumulated squared window weight.
+///
+/// Samples with a weight at or below `1e-12` get no window coverage and are set
+/// to zero.
+fn normalize<T: Sample, S: Copy + Zero + Div<T, Output = S>>(output: &mut [S], norm: &[T]) {
+    let eps = cast::<T>(1e-12);
+    for (o, &n) in output.iter_mut().zip(norm) {
+        *o = if n > eps { *o / n } else { S::zero() };
     }
 }
 
@@ -122,26 +255,14 @@ impl<T: Sample + FftNum> IstftBuilder<T> {
 /// [`Spectrogram`] via [`reconstruct`](Istft::reconstruct)) and obtain the
 /// signal with [`finish`](Istft::finish).
 pub struct Istft<T: Sample + FftNum> {
-    window: Window<T>,
-    frame_len: usize,
-    hop: usize,
     fft_size: usize,
     n_freqs: usize,
     inv_scale: T,
-    center: bool,
     fft: Arc<dyn ComplexToReal<T>>,
     spec_in: Vec<Complex<T>>,
     frame_out: Vec<T>,
     scratch: Vec<Complex<T>>,
-    output: Vec<T>,
-    norm: Vec<T>,
-    /// Start of the next frame, relative to the first sample still in `output`.
-    pos: usize,
-    /// Number of columns processed so far.
-    frames: usize,
-    /// Centered padding at the signal start that is not yet trimmed. Becomes
-    /// `0` once [`Istft::drain_ready`] has dropped it.
-    front_pad: usize,
+    wola: Wola<T, T>,
 }
 
 impl<T: Sample + FftNum> Istft<T> {
@@ -159,7 +280,7 @@ impl<T: Sample + FftNum> Istft<T> {
     /// Number of columns processed so far.
     #[must_use]
     pub fn frames(&self) -> usize {
-        self.frames
+        self.wola.frames()
     }
 
     /// Overlap-add one spectrogram column.
@@ -188,32 +309,7 @@ impl<T: Sample + FftNum> Istft<T> {
         self.fft
             .process_with_scratch(&mut self.spec_in, &mut self.frame_out, &mut self.scratch)
             .map_err(|_| StftError::Fft)?;
-
-        let end = self.pos + self.frame_len;
-        if self.output.len() < end {
-            self.output.resize(end, T::zero());
-            self.norm.resize(end, T::zero());
-        }
-
-        let inv = self.inv_scale;
-        let frame_len = self.frame_len;
-        let pos = self.pos;
-        let win = self.window.coefficients();
-        let out_seg = &mut self.output[pos..pos + frame_len];
-        let norm_seg = &mut self.norm[pos..pos + frame_len];
-        for (((o, n), &w), &fo) in out_seg
-            .iter_mut()
-            .zip(norm_seg.iter_mut())
-            .zip(win)
-            .zip(&self.frame_out[..frame_len])
-        {
-            let recon = fo * inv;
-            *o = *o + w * recon;
-            *n = *n + w * w;
-        }
-
-        self.pos += self.hop;
-        self.frames += 1;
+        self.wola.add_frame(&self.frame_out, self.inv_scale);
         Ok(())
     }
 
@@ -263,18 +359,7 @@ impl<T: Sample + FftNum> Istft<T> {
     /// With centered framing, the last `frame_len / 2` samples stay buffered,
     /// because they can be end padding that [`finish`](Istft::finish) trims.
     pub fn drain_ready(&mut self, out: &mut Vec<T>) -> usize {
-        let end_pad = if self.center { self.frame_len / 2 } else { 0 };
-        let ready = self.pos.min(self.output.len().saturating_sub(end_pad));
-        normalize(&mut self.output[..ready], &self.norm[..ready]);
-
-        let skip = self.front_pad.min(ready);
-        self.front_pad -= skip;
-        let before = out.len();
-        out.extend(self.output.drain(..ready).skip(skip));
-        self.norm.drain(..ready);
-        self.pos -= ready;
-
-        out.len() - before
+        self.wola.drain_ready(out)
     }
 
     /// Finish reconstruction: normalize by the accumulated window energy and
@@ -284,28 +369,7 @@ impl<T: Sample + FftNum> Istft<T> {
     /// that were not drained.
     #[must_use]
     pub fn finish(self) -> Vec<T> {
-        let mut output = self.output;
-        normalize(&mut output, &self.norm);
-
-        if self.center {
-            let end_pad = self.frame_len / 2;
-            let front = self.front_pad.min(output.len());
-            output.drain(..front);
-            output.truncate(output.len().saturating_sub(end_pad));
-        }
-
-        output
-    }
-}
-
-/// Divide each overlap-added sample by its accumulated squared window weight.
-///
-/// Samples with a weight at or below `1e-12` get no window coverage and are set
-/// to zero.
-fn normalize<T: Sample>(output: &mut [T], norm: &[T]) {
-    let eps = cast::<T>(1e-12);
-    for (o, &n) in output.iter_mut().zip(norm) {
-        *o = if n > eps { *o / n } else { T::zero() };
+        self.wola.finish()
     }
 }
 

@@ -1,5 +1,6 @@
 //! Forward short-time Fourier transform: streaming processor and builder.
 
+use crate::complex::ComplexStft;
 use crate::config::{PadMode, Scaling};
 use crate::error::StftError;
 use crate::sample::{cast, Sample};
@@ -7,7 +8,9 @@ use crate::window::Window;
 use alloc::collections::VecDeque;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::ops::Mul;
 use num_complex::Complex;
+use num_traits::Zero;
 use realfft::{FftNum, RealFftPlanner, RealToComplex};
 
 /// Frame layout shared by the forward and inverse transforms.
@@ -78,17 +81,18 @@ pub(crate) fn is_valid_scale<T: Sample>(scale: T) -> bool {
 ///
 /// `input` is the FFT input buffer (length `fft_size`). `window` has length
 /// `frame_len`, and `samples` yields at least `frame_len` values.
-pub(crate) fn fill_frame<T: Sample>(
-    input: &mut [T],
+/// The sample type `S` is `T` for real input and `Complex<T>` for complex input.
+pub(crate) fn fill_frame<T: Sample, S: Copy + Zero + Mul<T, Output = S>>(
+    input: &mut [S],
     window: &[T],
-    samples: impl IntoIterator<Item = T>,
+    samples: impl IntoIterator<Item = S>,
 ) {
     let (head, tail) = input.split_at_mut(window.len());
     for ((dst, &w), s) in head.iter_mut().zip(window).zip(samples) {
         *dst = s * w;
     }
 
-    tail.fill(T::zero());
+    tail.fill(S::zero());
 }
 
 /// Multiply every bin by `scale`, skipping the work when `scale` is `1`.
@@ -184,25 +188,13 @@ impl<T: Sample + FftNum> StftBuilder<T> {
     /// sample rate, or the resulting scale factor is not finite or is zero
     /// ([`StftError::InvalidScale`], e.g. a zero-sum window with
     /// [`Scaling::Magnitude`] or a sample rate of `0`).
-    pub fn build(self) -> Result<Stft<T>, StftError> {
-        let window = self.window.ok_or(StftError::MissingWindow)?;
+    pub fn build(mut self) -> Result<Stft<T>, StftError> {
+        let (window, geometry, scale) = self.validate()?;
         let FrameGeometry {
             frame_len,
             hop,
             fft_size,
-        } = FrameGeometry::validate(&window, self.hop, self.fft_size)?;
-
-        let scale = match self.scaling {
-            Scaling::None => T::one(),
-            Scaling::Magnitude => T::one() / window.sum(),
-            Scaling::Density => {
-                let fs = self.sample_rate.ok_or(StftError::MissingSampleRate)?;
-                T::one() / (cast::<T>(fs) * window.sum_squared()).sqrt()
-            }
-        };
-        if !is_valid_scale(scale) {
-            return Err(StftError::InvalidScale);
-        }
+        } = geometry;
 
         let fft = RealFftPlanner::<T>::new().plan_fft_forward(fft_size);
         let input = fft.make_input_vec();
@@ -225,6 +217,44 @@ impl<T: Sample + FftNum> StftBuilder<T> {
             scratch,
             ring: VecDeque::new(),
         })
+    }
+
+    /// Validate the configuration and build a [`ComplexStft`] for complex
+    /// input, which yields all `fft_size` bins per column.
+    ///
+    /// # Errors
+    /// Same as [`build`](Self::build).
+    pub fn build_complex(mut self) -> Result<ComplexStft<T>, StftError> {
+        let (window, geometry, scale) = self.validate()?;
+        Ok(ComplexStft::new(
+            window,
+            geometry,
+            scale,
+            self.center,
+            self.pad_mode,
+        ))
+    }
+
+    /// Check the configuration and compute the coefficient scale factor.
+    ///
+    /// Takes the window out of the builder, so call it once.
+    fn validate(&mut self) -> Result<(Window<T>, FrameGeometry, T), StftError> {
+        let window = self.window.take().ok_or(StftError::MissingWindow)?;
+        let geometry = FrameGeometry::validate(&window, self.hop, self.fft_size)?;
+
+        let scale = match self.scaling {
+            Scaling::None => T::one(),
+            Scaling::Magnitude => T::one() / window.sum(),
+            Scaling::Density => {
+                let fs = self.sample_rate.ok_or(StftError::MissingSampleRate)?;
+                T::one() / (cast::<T>(fs) * window.sum_squared()).sqrt()
+            }
+        };
+        if !is_valid_scale(scale) {
+            return Err(StftError::InvalidScale);
+        }
+
+        Ok((window, geometry, scale))
     }
 }
 
