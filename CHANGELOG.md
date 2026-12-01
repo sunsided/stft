@@ -6,6 +6,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.4.2]
+
 ### Added
 
 - `ComplexStft` computes a two-sided STFT of complex (IQ) input, streaming or
@@ -88,6 +90,7 @@ have been removed.
 - Bin center frequencies are now `k · fs / fft_size` (previously
   `k · fs / (2·(n_freqs − 1))`, which was off).
 
-[Unreleased]: https://github.com/sunsided/stft/compare/v0.4.1...HEAD
+[Unreleased]: https://github.com/sunsided/stft/compare/v0.4.2...HEAD
+[0.4.2]: https://github.com/sunsided/stft/compare/v0.4.1...v0.4.2
 [0.4.1]: https://github.com/sunsided/stft/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/sunsided/stft/compare/v0.3.1...v0.4.0
