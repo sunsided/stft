@@ -155,3 +155,53 @@ fn accessors_and_ring_buffer() {
     stft.reset();
     assert_eq!(stft.buffered(), 0);
 }
+
+/// Draining between columns yields the same signal as `reconstruct`, and the
+/// inverse rejects one-sided columns.
+#[test]
+fn inverse_drain_matches_reconstruct() {
+    let signal = tone(-300.0, 777);
+    for center in [false, true] {
+        let mut stft = ComplexStft::builder()
+            .window(Window::<f64>::hann(64))
+            .hop_size(16)
+            .fft_size(80)
+            .center(center)
+            .build_complex()
+            .unwrap();
+        let spec = stft.spectrogram(&signal);
+        let whole = stft
+            .inverse()
+            .unwrap()
+            .reconstruct_with_len(&spec, signal.len())
+            .unwrap();
+        // Uncentered edges sit under the window's zeros; check the interior.
+        let interior = 64..signal.len() - 64;
+        assert!(whole[interior.clone()]
+            .iter()
+            .zip(&signal[interior])
+            .all(|(a, b)| (a - b).norm() < 1e-9));
+
+        let mut istft = stft.inverse().unwrap();
+        assert_eq!(istft.n_freqs(), 80);
+        assert!(istft.process_column(&spec.column(0)[..41]).is_err());
+        let mut streamed = Vec::new();
+        for column in spec.columns() {
+            istft.process_column(column).unwrap();
+            let before = streamed.len();
+            let drained = istft.drain_ready(&mut streamed);
+            assert_eq!(drained, streamed.len() - before);
+        }
+        assert_eq!(istft.frames(), spec.n_frames());
+        assert!(!streamed.is_empty(), "draining must move samples out");
+        // Only the last frame's unfinished tail stays buffered: past the next
+        // frame start (`hop`), minus the end padding `finish` trims.
+        let tail = istft.finish();
+        assert_eq!(tail.len(), if center { 64 - 16 - 32 } else { 64 - 16 });
+        streamed.extend(tail);
+        assert!(streamed
+            .iter()
+            .zip(&whole)
+            .all(|(a, b)| (a - b).norm() < 1e-12));
+    }
+}

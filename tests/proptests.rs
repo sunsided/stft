@@ -405,3 +405,45 @@ proptest! {
         prop_assert_eq!(freqs, original);
     }
 }
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(64))]
+
+    /// Complex STFT followed by complex ISTFT reconstructs the signal for any
+    /// invertible window, hop up to half the frame, FFT zero padding, scaling
+    /// and padding mode. Same coverage rules as `round_trip_any_config`.
+    #[test]
+    fn complex_round_trip_any_config(
+        (frame, function) in (4usize..48).prop_flat_map(|frame| (Just(frame), invertible_window(frame))),
+        hop_frac in 0.0f64..1.0,
+        extra_fft in 0usize..9,
+        scaling in prop_oneof![Just(Scaling::None), Just(Scaling::Magnitude), Just(Scaling::Density)],
+        center in any::<bool>(),
+        mode in any_pad_mode(),
+        signal in complex_signal(100..200),
+    ) {
+        let hop = 1 + (hop_frac * (frame / 2 - 1) as f64) as usize;
+        let mut stft = Stft::builder()
+            .window(Window::<f64>::new(function, frame, Symmetry::Periodic))
+            .hop_size(hop)
+            .fft_size(frame + extra_fft)
+            .scaling(scaling)
+            .sample_rate(8000.0)
+            .center(center)
+            .pad_mode(mode)
+            .build_complex()
+            .unwrap();
+        let spec = stft.spectrogram(&signal);
+        let istft = stft.inverse().unwrap();
+        prop_assert_eq!(istft.n_freqs(), spec.n_freqs());
+        let recon = istft.reconstruct(&spec).unwrap();
+
+        let span = (spec.n_frames() - 1) * hop + frame;
+        let covered = if center { span - 2 * (frame / 2) } else { span };
+        prop_assert_eq!(recon.len(), covered);
+        let checked = if center { 0..covered } else { frame..covered.saturating_sub(frame) };
+        for i in checked {
+            prop_assert!((recon[i] - signal[i]).norm() < 1e-9, "sample {i}: {} vs {}", recon[i], signal[i]);
+        }
+    }
+}

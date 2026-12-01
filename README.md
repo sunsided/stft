@@ -16,7 +16,7 @@ streaming APIs, and optional mel spectrograms / MFCCs.
   of a full complex FFT on real input).
 - **Complex-input STFT** (`ComplexStft`) for IQ / baseband signals: all
   `fft_size` bins, signed frequencies and `fftshift`, so the sign of a Doppler
-  shift survives.
+  shift survives. `ComplexIstft` inverts it.
 - **Inverse STFT** with weighted overlap-add (WOLA) for perfect reconstruction,
   streaming or batch.
 - **Windows**: rectangular, Hann, Hamming, Blackman, Blackman-Harris, Nuttall,

@@ -352,9 +352,12 @@ fn drain_ready_matches_finish() {
             let mut streamed = Vec::new();
             for column in spec.columns() {
                 istft.process_column(column).unwrap();
-                istft.drain_ready(&mut streamed);
+                let before = streamed.len();
+                let drained = istft.drain_ready(&mut streamed);
+                assert_eq!(drained, streamed.len() - before);
                 assert_eq!(istft.drain_ready(&mut streamed), 0);
             }
+            assert!(!streamed.is_empty(), "draining must move samples out");
             streamed.extend(istft.finish());
 
             assert_eq!(

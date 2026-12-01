@@ -1,8 +1,10 @@
-//! Forward short-time Fourier transform over complex samples (two-sided).
+//! Short-time Fourier transform over complex samples (two-sided): forward
+//! [`ComplexStft`] and inverse [`ComplexIstft`].
 
 use crate::batch::{frame_count, pad_signal, Spectrogram};
 use crate::config::PadMode;
 use crate::error::StftError;
+use crate::istft::{IstftBuilder, Wola};
 use crate::sample::{cast, Sample};
 use crate::stft::{apply_scale, fill_frame, FrameGeometry, StftBuilder};
 use crate::window::Window;
@@ -261,6 +263,163 @@ impl<T: Sample + FftNum> ComplexStft<T> {
         self.fft
             .process_with_scratch(&mut self.buffer, &mut self.scratch);
         apply_scale(&mut self.buffer, self.scale);
+    }
+}
+
+/// An inverse short-time Fourier transform that reconstructs a complex signal
+/// from two-sided spectrogram columns using weighted overlap-add.
+///
+/// It inverts [`ComplexStft`]: each column holds all `fft_size` bins in FFT
+/// order. Build one with [`ComplexStft::inverse`], or with
+/// [`IstftBuilder::build_complex`] for a hand-made configuration. The API
+/// mirrors [`Istft`](crate::Istft).
+///
+/// ```
+/// use ruststft::{Complex, ComplexStft, Window};
+///
+/// let signal: Vec<Complex<f64>> = (0..1_000)
+///     .map(|n| Complex::new((n as f64 * 0.1).sin(), (n as f64 * 0.03).cos()))
+///     .collect();
+///
+/// let mut stft = ComplexStft::builder()
+///     .window(Window::<f64>::hann(128))
+///     .hop_size(32)
+///     .center(true)
+///     .build_complex()
+///     .unwrap();
+/// let spec = stft.spectrogram(&signal);
+/// let recon = stft.inverse().unwrap().reconstruct(&spec).unwrap();
+///
+/// // Centered framing reconstructs every sample the frames reach.
+/// assert!(recon.len() > 950);
+/// assert!(recon.iter().zip(&signal).all(|(a, b)| (a - b).norm() < 1e-9));
+/// ```
+pub struct ComplexIstft<T: Sample + FftNum> {
+    fft_size: usize,
+    inv_scale: T,
+    fft: Arc<dyn Fft<T>>,
+    buffer: Vec<Complex<T>>,
+    scratch: Vec<Complex<T>>,
+    wola: Wola<T, Complex<T>>,
+}
+
+impl<T: Sample + FftNum> ComplexIstft<T> {
+    /// Start building a [`ComplexIstft`]. Finish with
+    /// [`build_complex`](IstftBuilder::build_complex).
+    pub fn builder() -> IstftBuilder<T> {
+        IstftBuilder::default()
+    }
+
+    /// Plan the inverse FFT for an already validated configuration.
+    pub(crate) fn new(wola: Wola<T, Complex<T>>, fft_size: usize, inv_scale: T) -> Self {
+        let fft = FftPlanner::<T>::new().plan_fft_inverse(fft_size);
+        let zero = Complex::new(T::zero(), T::zero());
+        let scratch = vec![zero; fft.get_inplace_scratch_len()];
+        Self {
+            fft_size,
+            inv_scale,
+            fft,
+            buffer: vec![zero; fft_size],
+            scratch,
+            wola,
+        }
+    }
+
+    /// Number of frequency bins expected per column: `fft_size`.
+    #[must_use]
+    pub fn n_freqs(&self) -> usize {
+        self.fft_size
+    }
+
+    /// Number of columns processed so far.
+    #[must_use]
+    pub fn frames(&self) -> usize {
+        self.wola.frames()
+    }
+
+    /// Overlap-add one two-sided spectrogram column (FFT order).
+    ///
+    /// # Errors
+    /// Returns [`StftError::LengthMismatch`] if `column.len() != n_freqs`.
+    pub fn process_column(&mut self, column: &[Complex<T>]) -> Result<(), StftError> {
+        if column.len() != self.fft_size {
+            return Err(StftError::LengthMismatch {
+                expected: self.fft_size,
+                got: column.len(),
+            });
+        }
+
+        self.buffer.copy_from_slice(column);
+        self.fft
+            .process_with_scratch(&mut self.buffer, &mut self.scratch);
+        self.wola.add_frame(&self.buffer, self.inv_scale);
+        Ok(())
+    }
+
+    /// Overlap-add an entire [`Spectrogram`] and return the reconstructed
+    /// signal.
+    ///
+    /// The output covers only the samples that the frames reach. It can be up
+    /// to `hop - 1` samples shorter than the analyzed signal. Use
+    /// [`reconstruct_with_len`](ComplexIstft::reconstruct_with_len) to get an
+    /// exact length.
+    ///
+    /// # Errors
+    /// Propagates errors from [`process_column`](ComplexIstft::process_column).
+    pub fn reconstruct(
+        mut self,
+        spectrogram: &Spectrogram<T>,
+    ) -> Result<Vec<Complex<T>>, StftError> {
+        for column in spectrogram.columns() {
+            self.process_column(column)?;
+        }
+        Ok(self.finish())
+    }
+
+    /// Like [`reconstruct`](ComplexIstft::reconstruct), but return exactly
+    /// `len` samples: zero-pad or truncate the end.
+    ///
+    /// # Errors
+    /// Propagates errors from [`process_column`](ComplexIstft::process_column).
+    pub fn reconstruct_with_len(
+        self,
+        spectrogram: &Spectrogram<T>,
+        len: usize,
+    ) -> Result<Vec<Complex<T>>, StftError> {
+        let mut output = self.reconstruct(spectrogram)?;
+        output.resize(len, Complex::new(T::zero(), T::zero()));
+        Ok(output)
+    }
+
+    /// Move all samples that no later column can change into `out`. Returns
+    /// the number of samples appended; see
+    /// [`Istft::drain_ready`](crate::Istft::drain_ready).
+    pub fn drain_ready(&mut self, out: &mut Vec<Complex<T>>) -> usize {
+        self.wola.drain_ready(out)
+    }
+
+    /// Finish reconstruction: normalize by the accumulated window energy and
+    /// return the signal, trimming centered padding if configured.
+    #[must_use]
+    pub fn finish(self) -> Vec<Complex<T>> {
+        self.wola.finish()
+    }
+}
+
+impl<T: Sample + FftNum> ComplexStft<T> {
+    /// Build a [`ComplexIstft`] that exactly inverts this forward transform
+    /// (same window, hop, FFT size, scaling and centering).
+    ///
+    /// # Errors
+    /// Returns [`StftError`] if the mirrored configuration is invalid.
+    pub fn inverse(&self) -> Result<ComplexIstft<T>, StftError> {
+        IstftBuilder::default()
+            .window(self.window.clone())
+            .hop_size(self.hop)
+            .fft_size(self.fft_size)
+            .forward_scale(self.scale)
+            .center(self.center)
+            .build_complex()
     }
 }
 
