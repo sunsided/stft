@@ -132,6 +132,43 @@ for column in stft.columns() {
 output.extend(istft.finish());
 ```
 
+## Complex input (IQ)
+
+`ComplexStft` takes complex samples and keeps all `fft_size` bins, so
+negative and positive frequencies stay apart (for example, approaching vs.
+receding targets in radar micro-Doppler). `freqs` gives signed frequencies in
+FFT order; `spectrum::fftshift` sorts bins into ascending order.
+
+```rust
+use ruststft::{spectrum, Complex, ComplexStft, Window};
+
+// A complex tone at -1 kHz, sampled at 8 kHz.
+let fs = 8_000.0;
+let signal: Vec<Complex<f64>> = (0..4_096)
+    .map(|n| Complex::from_polar(1.0, -2.0 * std::f64::consts::PI * 1_000.0 * n as f64 / fs))
+    .collect();
+
+let mut stft = ComplexStft::builder()
+    .window(Window::<f64>::hann(256))
+    .hop_size(64)
+    .build_complex()
+    .unwrap();
+let spec = stft.spectrogram(&signal);
+
+let mut freqs = stft.freqs(fs); // -4000 Hz .. +3968.75 Hz after the shift
+let mut column = spec.column(0).to_vec();
+spectrum::fftshift(&mut freqs);
+spectrum::fftshift(&mut column);
+
+let power = spectrum::power(&column);
+let peak = (0..power.len()).max_by(|&a, &b| power[a].total_cmp(&power[b])).unwrap();
+assert_eq!(freqs[peak], -1_000.0);
+
+// `inverse()` reconstructs the complex signal.
+let recon = stft.inverse().unwrap().reconstruct(&spec).unwrap();
+assert!((recon[1_000] - signal[1_000]).norm() < 1e-9);
+```
+
 ## Examples
 
 Runnable programs live in [`examples/`](examples):
