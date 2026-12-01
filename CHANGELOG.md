@@ -6,6 +6,16 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- `ComplexStft` computes a two-sided STFT of complex (IQ) input, streaming or
+  batch, backed by `rustfft`. Build it with `StftBuilder::build_complex()`; it
+  shares the window, hop, FFT size, scaling and centering options of `Stft`.
+  `ComplexStft::freqs()` returns signed frequencies in FFT order
+  ([#9](https://github.com/sunsided/stft/issues/9)).
+- `spectrum::fftshift()` and `spectrum::ifftshift()` reorder a two-sided
+  spectrum into ascending frequency order and back.
+
 ## [0.4.1]
 
 ### Added

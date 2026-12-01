@@ -18,9 +18,10 @@ version = "0.4.1"
 
 [features]
 default = ["std"]
-# Enables the FFT-backed processors (forward/inverse STFT, batch spectrograms).
-# Required because the `realfft`/`rustfft` backend depends on `std`.
-std = ["dep:realfft", "num-traits/std", "num-complex/std"]
+# Enables the FFT-backed processors (forward/inverse STFT, complex-input STFT,
+# batch spectrograms). Required because the `realfft`/`rustfft` backend depends
+# on `std`.
+std = ["dep:realfft", "dep:rustfft", "num-traits/std", "num-complex/std"]
 # Mel filterbank, (log-)mel spectrogram and MFCC. Pure math, `no_std`-capable.
 mel = []
 # `Array2` input/output for batch spectrograms. Pulls in `std`.
@@ -37,6 +38,7 @@ wasm_simd = ["std", "realfft/wasm_simd"]
 num-complex = { version = "0.4.6", default-features = false, features = ["libm"] }
 num-traits = { version = "0.2.19", default-features = false, features = ["libm"] }
 realfft = { version = "3.4.0", optional = true }
+rustfft = { version = "6.2.0", optional = true }
 ndarray = { version = "0.16.1", optional = true, default-features = false, features = ["std"] }
 rayon = { version = "1.10.0", optional = true }
 serde = { version = "1.0", optional = true, default-features = false, features = ["derive", "alloc"] }

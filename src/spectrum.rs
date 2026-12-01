@@ -59,6 +59,27 @@ pub fn phase<T: Sample>(spectrum: &[Complex<T>]) -> Vec<T> {
     spectrum.iter().map(|z| z.arg()).collect()
 }
 
+/// Reorder a two-sided spectrum (or its frequencies) from FFT order into
+/// ascending frequency order, moving the zero-frequency bin to index
+/// `len / 2`. Matches NumPy's `fftshift`.
+///
+/// ```
+/// let mut bins = [0, 1, 2, -2, -1];
+/// ruststft::spectrum::fftshift(&mut bins);
+/// assert_eq!(bins, [-2, -1, 0, 1, 2]);
+/// ```
+pub fn fftshift<X>(bins: &mut [X]) {
+    let half = bins.len() / 2;
+    bins.rotate_right(half);
+}
+
+/// Undo [`fftshift`]: reorder from ascending frequency order back into FFT
+/// order. Matches NumPy's `ifftshift`.
+pub fn ifftshift<X>(bins: &mut [X]) {
+    let half = bins.len() / 2;
+    bins.rotate_left(half);
+}
+
 /// Smallest power clamped to before taking a logarithm, avoiding `-inf`.
 /// Matches librosa's `power_to_db` default (`-100 dB` re `1`).
 const POWER_AMIN: f64 = 1e-10;

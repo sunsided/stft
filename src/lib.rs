@@ -5,13 +5,16 @@
 //! - **Forward STFT** over real-valued signals, in both *streaming* and *batch*
 //!   modes, backed by [`realfft`] (≈2× faster and half the memory of a full
 //!   complex FFT on real input).
+//! - **Complex-input STFT** ([`ComplexStft`]) for IQ/baseband signals,
+//!   yielding the full two-sided spectrum with signed frequencies.
 //! - **Inverse STFT** with weighted overlap-add (WOLA) for perfect
 //!   reconstruction.
 //! - A **rich window library** (Hann, Hamming, Blackman/-Harris, Nuttall,
 //!   Bartlett, triangular, Welch, cosine, Tukey, Kaiser, Gaussian, flat-top)
 //!   with both periodic (spectral-analysis) and symmetric (filter-design)
 //!   variants.
-//! - **Spectrum helpers**: magnitude, power, phase and decibel conversions.
+//! - **Spectrum helpers**: magnitude, power, phase, decibel conversions and
+//!   `fftshift`/`ifftshift`.
 //! - Optional **mel** spectrograms and **MFCC**s (`mel` feature).
 //! - Optional `ndarray` I/O (`ndarray`), parallel batch processing
 //!   (`rayon`) and configuration (de)serialization (`serde`).
@@ -92,6 +95,8 @@ pub mod mel;
 #[cfg(feature = "std")]
 mod batch;
 #[cfg(feature = "std")]
+mod complex;
+#[cfg(feature = "std")]
 mod istft;
 #[cfg(feature = "std")]
 mod stft;
@@ -104,6 +109,9 @@ pub use window::{Symmetry, Window, WindowFunction};
 #[cfg(feature = "std")]
 #[cfg_attr(docsrs, doc(cfg(feature = "std")))]
 pub use batch::Spectrogram;
+#[cfg(feature = "std")]
+#[cfg_attr(docsrs, doc(cfg(feature = "std")))]
+pub use complex::{ComplexColumns, ComplexStft};
 #[cfg(feature = "std")]
 #[cfg_attr(docsrs, doc(cfg(feature = "std")))]
 pub use istft::{Istft, IstftBuilder};
